@@ -1278,6 +1278,20 @@ static NSUInteger DigitTraitsSample(UIWindow *win, NSString **srcClass) {
     return [d accessibilityTraits];
 }
 
+// v18：把删除键往上 8 层祖先的特征打到日志里。
+// 目的是看数字键所在容器有没有带 AllowsDirectInteraction（0x2000），
+// 有没有哪个祖先自己是无障碍元素——这能解释数字键为什么能抬手输入。
+static void LogAncestorTraits(UIView *v) {
+    NSMutableString *s = [NSMutableString string];
+    UIView *cur = v;
+    for (int i = 0; i < 8 && cur; i++) {
+        [s appendFormat:@"%@(0x%llx,e=%d) <- ", NSStringFromClass([cur class]),
+            (unsigned long long)[cur accessibilityTraits], (int)[cur isAccessibilityElement]];
+        cur = cur.superview;
+    }
+    A11yLog(@"删除键祖先链：%@", s);
+}
+
 static void ConfigureDeleteControl(UIView *v) {
     if (objc_getAssociatedObject(v, &kDelKey1)) return;
     objc_setAssociatedObject(v, &kDelKey1, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1289,18 +1303,17 @@ static void ConfigureDeleteControl(UIView *v) {
     cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     cover.backgroundColor = [UIColor clearColor];
     cover.accessibilityLabel = @"删除";
-    // v17：删除键不再自称「按钮」。旁白对按钮一律要求双击；数字键是抬手即输入，
-    // 说明数字键的特征不是 Button。这里直接取现场数字键的 traits 原样镜像过来，
-    // 让删除键走旁白打字那一套语义；取不到时退回 KeyboardKey。
+    // v18：真机日志显示数字键特征是 0x31 = Button|Selected|PlaysSound，并没有 KeyboardKey。
+    // 说明数字键能抬手输入不是靠特征，而是靠所在容器 / App 自己的触摸处理。
+    // 这里把删除键改成纯粹的「直接触摸区」：不带 Button，旁白不再要求双击，
+    // 触摸直接落到这个控件上，靠 touchUpInside 在抬手时删一位。
     NSString *srcCls = nil;
     NSUInteger digitTraits = DigitTraitsSample(v.window, &srcCls);
-    if (digitTraits != 0) {
-        cover.accessibilityTraits = digitTraits;
-        A11yLog(@"删除键特征镜像数字键：0x%llx 取自 %@", (unsigned long long)digitTraits, srcCls ?: @"?");
-    } else {
-        cover.accessibilityTraits = UIAccessibilityTraitKeyboardKey;
-        A11yLog(@"未取到数字键样本，删除键改用 KeyboardKey(0x%llx)", (unsigned long long)UIAccessibilityTraitKeyboardKey);
-    }
+    cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
+    A11yLog(@"删除键特征=AllowsDirectInteraction(0x%llx) 数字键样本=0x%llx 取自 %@",
+            (unsigned long long)UIAccessibilityTraitAllowsDirectInteraction,
+            (unsigned long long)digitTraits, srcCls ?: @"?");
+    LogAncestorTraits(v);
     cover.accessibilityHint = @"抬手删除一位，长按清空";
     cover.isAccessibilityElement = YES;
     // v11：只在「抬手」这一下删一位。按下不算，避免按住不放被当成连删；
@@ -2118,7 +2131,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v17 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v18 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2130,7 +2143,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v17 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v18 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
