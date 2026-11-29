@@ -1244,6 +1244,40 @@ static UIView *FindGeometricDelete(UIView *root, CGRect bounds, int depth, UIVie
     return found;
 }
 
+// v17：找出一个真实的数字键控件，把它的无障碍特征当作样本。
+// 数字键的 class 多带 NumberPadKey，或者 accessibilityLabel 就是单个 0~9。
+static BOOL IsDialDigitElement(UIView *v) {
+    NSString *cls = NSStringFromClass([v class]);
+    if ([cls rangeOfString:@"NumberPadKey" options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    if ([cls rangeOfString:@"DialerKey" options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    NSString *lab = [v accessibilityLabel];
+    if (lab.length == 1) {
+        unichar c = [lab characterAtIndex:0];
+        if (c >= '0' && c <= '9') return YES;
+    }
+    return NO;
+}
+
+static UIView *FindDigitSample(UIView *root, int depth, UIView *found) {
+    if (!root || depth > 14) return found;
+    if (found) return found;
+    if ([root isKindOfClass:[UIView class]] && !([root isKindOfClass:[UIWindow class]]) &&
+        [root isAccessibilityElement] && IsDialDigitElement(root)) return root;
+    for (UIView *s in root.subviews) {
+        found = FindDigitSample(s, depth + 1, found);
+        if (found) return found;
+    }
+    return found;
+}
+
+static NSUInteger DigitTraitsSample(UIWindow *win, NSString **srcClass) {
+    if (srcClass) *srcClass = nil;
+    UIView *d = FindDigitSample(win, 0, nil);
+    if (!d) return 0;
+    if (srcClass) *srcClass = [NSStringFromClass([d class]) copy];
+    return [d accessibilityTraits];
+}
+
 static void ConfigureDeleteControl(UIView *v) {
     if (objc_getAssociatedObject(v, &kDelKey1)) return;
     objc_setAssociatedObject(v, &kDelKey1, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1255,9 +1289,19 @@ static void ConfigureDeleteControl(UIView *v) {
     cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     cover.backgroundColor = [UIColor clearColor];
     cover.accessibilityLabel = @"删除";
-    // v10：加 AllowsDirectInteraction 后旁白不再要求「先选中再双击」，手指按下抬手就删一位，
-    // 和系统电话删除键的体感一致
-    cover.accessibilityTraits = UIAccessibilityTraitButton | UIAccessibilityTraitAllowsDirectInteraction;
+    // v17：删除键不再自称「按钮」。旁白对按钮一律要求双击；数字键是抬手即输入，
+    // 说明数字键的特征不是 Button。这里直接取现场数字键的 traits 原样镜像过来，
+    // 让删除键走旁白打字那一套语义；取不到时退回 KeyboardKey。
+    NSString *srcCls = nil;
+    NSUInteger digitTraits = DigitTraitsSample(v.window, &srcCls);
+    if (digitTraits != 0) {
+        cover.accessibilityTraits = digitTraits;
+        A11yLog(@"删除键特征镜像数字键：0x%llx 取自 %@", (unsigned long long)digitTraits, srcCls ?: @"?");
+    } else {
+        cover.accessibilityTraits = UIAccessibilityTraitKeyboardKey;
+        A11yLog(@"未取到数字键样本，删除键改用 KeyboardKey(0x%llx)", (unsigned long long)UIAccessibilityTraitKeyboardKey);
+    }
+    cover.accessibilityHint = @"抬手删除一位，长按清空";
     cover.isAccessibilityElement = YES;
     // v11：只在「抬手」这一下删一位。按下不算，避免按住不放被当成连删；
     // 长按阈值提到 1.5 秒，正常抬手不会误触发全清
@@ -2074,7 +2118,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v16 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v17 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2086,7 +2130,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v16 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v17 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
