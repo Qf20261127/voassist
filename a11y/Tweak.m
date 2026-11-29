@@ -1359,7 +1359,26 @@ static void ConfigureDeleteControl(UIView *v) {
     v.isAccessibilityElement = NO;
     v.accessibilityTraits = 0;
     v.accessibilityElementsHidden = NO;
-    [v addSubview:cover];
+    // v21：真机日志显示数字键是 0x31（Button|Selected|PlaysSound），跟我们手上的删除键没本质差别，
+    // 但它能「摸到就抬手输入」。差别不在控件，而在区域：数字键住在 TPDialerNumberPad 里，
+    // 那块是对旁白的直接触摸区，触摸整块交给 App；删除键住在这块区域外面，旁白才会逐元素拦。
+    // 所以把覆盖层挂到拨号盘视图上（坐标换算），让删除键成为数字键的兄弟，享受同一套直通待遇。
+    UIView *pad = v.window ? FindNumberPad(v.window, 0) : nil;
+    if (pad) {
+        cover.frame = [v convertRect:v.bounds toView:pad];
+        cover.autoresizingMask = UIViewAutoresizingNone;
+        if (pad.clipsToBounds) pad.clipsToBounds = NO;
+        [pad addSubview:cover];
+        A11yLog(@"删除键改挂到拨号盘 %@ 尺寸=%@ 原始clipsToBounds=%d pad(e=%d,traits=0x%llx)",
+                NSStringFromClass([pad class]), NSStringFromCGSize(pad.bounds.size),
+                (int)pad.clipsToBounds, (int)pad.isAccessibilityElement,
+                (unsigned long long)pad.accessibilityTraits);
+    } else {
+        cover.frame = v.bounds;
+        cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [v addSubview:cover];
+        A11yLog(@"未找到拨号盘，删除键仍挂在原生按钮上");
+    }
     objc_setAssociatedObject(v, &kCoverRef, cover, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     A11yLog(@"删除键配置完成 cover(e=%d,traits=0x%llx,hidden=%d) 原生(e=%d,hidden=%d)",
             (int)cover.isAccessibilityElement, (unsigned long long)cover.accessibilityTraits,
@@ -1378,6 +1397,22 @@ static void ReassertDeleteState(UIView *v) {
         cover.isAccessibilityElement = YES;
         cover.accessibilityElementsHidden = NO;
         cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
+        // 挂在拨号盘上时父视图会重排，每轮按当前布局重算位置；也被移除了就重新挂回去
+        UIView *sup = cover.superview;
+        if (!sup) {
+            UIView *pad = v.window ? FindNumberPad(v.window, 0) : nil;
+            if (pad) {
+                cover.frame = [v convertRect:v.bounds toView:pad];
+                [pad addSubview:cover];
+            } else {
+                cover.frame = v.bounds;
+                [v addSubview:cover];
+            }
+        } else if (sup == v) {
+            cover.frame = v.bounds;
+        } else {
+            cover.frame = [v convertRect:v.bounds toView:sup];
+        }
     }
 }
 
@@ -2180,7 +2215,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v20 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v21 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2192,7 +2227,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v20 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v21 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
