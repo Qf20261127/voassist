@@ -1112,17 +1112,14 @@ static void AttachPadTaps(void) {
         return;
     }
     NSString *after = [cur substringToIndex:cur.length - 1];
-    if (f) {
-        // 绕过 setText 的补全拦截，直接写回，保证一次点击只减一位
-        WriteDialAll(after);
-    }
+    // v12：以前只写 UITextField。屏幕上那行号码是 UILabel 画的，所以内部少了一位、屏幕还是老号码，
+    // 用户只能怀疑没删成功。改成 UITextField 和「号码样子」的 UILabel 一起写。
+    WriteDialAllV10(after);
     gLastDial = after;
     gUserTyped = DigitsOnly(after);
     NSString *msg = after.length ? [NSString stringWithFormat:@"删除一位，还剩 %@", after] : @"号码已清空";
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, msg);
-    });
+    // v12：以前延后 0.25 秒播报，常被旁白自己的语音压掉听不到；改成立即播
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, msg);
     A11yLog(@"删除一位，剩 %@", after);
 }
 
@@ -1543,11 +1540,16 @@ static void RefreshBarFor(NSString *typed) {
         }
         gBarKey = q;
 
-        // App 有自己的视图层级和重排逻辑，挂在 rootViewController.view 上会被它的视图盖住/被重排带走；
-        // 直接挂到 window 本身，window 的子视图永远在所有控制器视图之上。
+        // v12：以前挂在 window 上，整块 App 视图在旁白眼里是一个模态子树，候选条落在模态之外，
+        // 只能手指摸到、左右滑根本滑不过来。现在挂到 App 自己的最外层容器，和拨号盘同属一棵子树。
         UIWindow *win = gDialField.window ? gDialField.window : KeyWindowNow();
         if (!win) return;
         UIView *host = win;
+        if (gDialField) {
+            UIView *v = gDialField;
+            while (v.superview && v.superview != win) v = v.superview;
+            if (v != win) host = v;
+        }
 
         CGFloat h = 44;
         CGFloat y = host.bounds.size.height - 320;
@@ -1571,12 +1573,7 @@ static void RefreshBarFor(NSString *typed) {
 
             gBarScroll = [[UIScrollView alloc] initWithFrame:gBar.bounds];
             gBarScroll.showsHorizontalScrollIndicator = NO;
-
-            gBarStack = [[UIStackView alloc] initWithFrame:CGRectMake(0, 0, gBarScroll.bounds.size.width, 44)];
-            gBarStack.axis = UILayoutConstraintAxisHorizontal;
-            gBarStack.alignment = UIStackViewAlignmentFill;
-            gBarStack.spacing = 6;
-            [gBarScroll addSubview:gBarStack];
+            gBarScroll.accessibilityElementsHidden = NO;
             [gBar addSubview:gBarScroll];
             [host addSubview:gBar];
         }
@@ -1587,10 +1584,7 @@ static void RefreshBarFor(NSString *typed) {
         [host bringSubviewToFront:gBar];
         A11yLog(@"候选条落位 host=%@ frame=%@", NSStringFromClass([host class]), NSStringFromCGRect(barFrame));
 
-        for (UIView *v in [gBarStack.arrangedSubviews copy]) {
-            [gBarStack removeArrangedSubview:v];
-            [v removeFromSuperview];
-        }
+        for (UIView *v in [gBarScroll.subviews copy]) [v removeFromSuperview];
 
         CGFloat cursorX = 4;
         for (NSDictionary *c in cands) {
@@ -1601,16 +1595,17 @@ static void RefreshBarFor(NSString *typed) {
             b.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
             b.accessibilityLabel = title;
             b.accessibilityTraits = UIAccessibilityTraitButton;
+            b.isAccessibilityElement = YES;
             static char kNumKey;
             objc_setAssociatedObject(b, &kNumKey, c[@"digits"], OBJC_ASSOCIATION_COPY_NONATOMIC);
             [b addTarget:[A11yHelper shared] action:@selector(tapCandidate:) forControlEvents:UIControlEventTouchUpInside];
-            CGFloat w = MAX(96, [title sizeWithAttributes:@{NSFontAttributeName:b.titleLabel.font}].width + 22);
-            b.frame = CGRectMake(cursorX, 2, w, 44);
+            CGFloat w = MAX(110, MIN(300, [title sizeWithAttributes:@{NSFontAttributeName:b.titleLabel.font}].width + 22));
+            // v12：不用 UIStackView，直接摆 frame。上次快照里第一条被拉成 812pt 宽，一条就占了整屏。
+            b.frame = CGRectMake(cursorX, 2, w, 40);
             cursorX += w + 6;
-            [gBarStack addArrangedSubview:b];
+            [gBarScroll addSubview:b];
         }
-        gBarStack.frame = CGRectMake(0, 0, MAX(cursorX, gBarScroll.bounds.size.width), 44);
-        gBarScroll.contentSize = gBarStack.frame.size;
+        gBarScroll.contentSize = CGSizeMake(MAX(cursorX, gBarScroll.bounds.size.width), 44);
         gBar.frame = barFrame;   // 输入区位置变了就跟着走
     });
 }
@@ -2073,7 +2068,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v15 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v16 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2085,7 +2080,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v15 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v16 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
