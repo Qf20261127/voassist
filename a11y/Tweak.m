@@ -1547,7 +1547,13 @@ static void RefreshBarFor(NSString *typed) {
         UIView *host = win;
         if (gDialField) {
             UIView *v = gDialField;
-            while (v.superview && v.superview != win) v = v.superview;
+            while (v.superview) {
+                if (v.superview == win) break;
+                if ([NSStringFromClass([v.superview class]) rangeOfString:@"ViewControllerWrapperView"
+                                                                   options:NSCaseInsensitiveSearch].location != NSNotFound)
+                    break;                    // 停到 VC 的根容器子视图（拨号盘的直接父视图）
+                v = v.superview;
+            }
             if (v != win) host = v;
         }
 
@@ -2092,6 +2098,7 @@ __attribute__((constructor)) static void A11yInit(void) {
         AttachBlacklistButton();
         AttachCellActions();
         SweepSettingsIfNeeded();
+        if (gBar && !HasClassFrag(KeyWindowNow(), @"NumberPad", 0)) RemoveBar();
     }];
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 
