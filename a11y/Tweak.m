@@ -1082,8 +1082,10 @@ static void AttachPadTaps(void) {
 + (instancetype)shared;
 - (void)tap:(id)g;
 - (void)tapUp:(id)g;
+- (void)focusDelete;
 - (void)longPress:(UILongPressGestureRecognizer *)g;
 @property (nonatomic) NSTimeInterval touchDownTs;
+@property (nonatomic) NSTimeInterval focusDelTs;
 @end
 
 @implementation A11yDel
@@ -1098,10 +1100,22 @@ static void AttachPadTaps(void) {
 - (void)tapUp:(id)g          { [self doDelete:@"抬手"]; }
 - (void)tapGesture:(id)g     { [self doDelete:@"手势"]; }
 - (void)tap:(id)g            { [self doDelete:@"激活"]; }
+// v20：官方 UIAccessibilityFocus 文档给出的解法——旁白把焦点放到元素的同时就完成动作，
+// 用户不用再点一次。这里焦点一落到删除键就删一位，等价于「摸到就删」。
+- (void)focusDelete {
+    self.focusDelTs = [NSDate timeIntervalSinceReferenceDate];
+    [self doDelete:@"聚焦"];
+}
 
 - (void)doDelete:(NSString *)src {
     static NSTimeInterval lastDel = 0;
     NSTimeInterval nowTs = [NSDate timeIntervalSinceReferenceDate];
+    // v20：聚焦那一下已经删过一位，同一次触摸随后的抬手不能再删，否则一摸掉两位
+    if (([src isEqualToString:@"抬手"] || [src isEqualToString:@"手势"]) &&
+        self.focusDelTs > 0 && nowTs - self.focusDelTs < 0.6) {
+        A11yLog(@"%@ 已忽略：刚到过聚焦删除（%.0fms）", src, (nowTs - self.focusDelTs) * 1000.0);
+        return;
+    }
     double heldMs = (self.touchDownTs > 0) ? (nowTs - self.touchDownTs) * 1000.0 : -1.0;
     A11yLog(@"删除入口=%@ 按住时长=%.0fms", src, heldMs);
     if (nowTs - lastDel < 0.35) return;   // 多入口可能同时到达，去抖保证一次只删一位
@@ -1144,13 +1158,14 @@ static void AttachPadTaps(void) {
 @end
 
 @implementation A11yDelButton
-// v19：getter 直接硬返回，不依赖属性值，App 之后怎么设都改不回来
-- (BOOL)isAccessibilityElement { return NO; }
-- (BOOL)accessibilityElementsHidden { return YES; }
-- (UIAccessibilityTraits)accessibilityTraits { return 0; }
+// v20：回到「可访问 + 直接触摸」的正路，但用官方 UIAccessibilityFocus 的解法补掉
+// 「第一下只用来定位焦点」的那一次：焦点一进来就删一位。
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
     [A11yDel shared].touchDownTs = [NSDate timeIntervalSinceReferenceDate];
+}
+- (void)accessibilityElementDidBecomeFocused {
+    [[A11yDel shared] focusDelete];
 }
 - (BOOL)accessibilityActivate {
     [[A11yDel shared] tap:nil];
@@ -1315,23 +1330,18 @@ static void ConfigureDeleteControl(UIView *v) {
     cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     cover.backgroundColor = [UIColor clearColor];
     cover.accessibilityLabel = @"删除";
-    // v19：v18 的真机日志证明「AllowsDirectInteraction」没能解决问题。
-    // 祖先链显示原生删除键是 Button(0x1)、isAccessibilityElement=1，旁白会拦下第一下触摸
-    // 先聚焦并朗读「删除」，所以用户必须点两下；第一下的抬手事件根本到不了控件。
-    // 结论：只要删除键还是无障碍元素，旁白就一定拦第一下。
-    // 数字键能抬手输入，是因为它所在区域对旁白的角色跟普通按钮不同。
-    // 这一版把删除键整块退出无障碍树（e=NO + accessibilityElementsHidden=YES），
-    // 旁白落到这块空白区域时不做拦截，触摸直接下发给 UIKit，
-    // touchUpInside 就能在原生的「抬手」时刻删一位——这才是一摸一抬的手感。
-    // 代价：旁白不再朗读「删除」这个标签，焦点框也不会停在这里。
+    // v20：换回官方推荐路线——保留可访问 + 直接触摸，再用
+    // accessibilityElementDidBecomeFocused 把「定位焦点」那一次一并做掉，等于摸到就删。
     NSString *srcCls = nil;
     NSUInteger digitTraits = DigitTraitsSample(v.window, &srcCls);
-    cover.accessibilityTraits = 0;
-    cover.isAccessibilityElement = NO;
-    cover.accessibilityElementsHidden = YES;
+    cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
+    cover.isAccessibilityElement = YES;
+    cover.accessibilityElementsHidden = NO;
     cover.accessibilityLabel = @"删除";
-    cover.accessibilityHint = @"抬手删除一位，长按清空";
-    A11yLog(@"删除键退出无障碍树 数字键样本=0x%llx 取自 %@", (unsigned long long)digitTraits, srcCls ?: @"?");
+    cover.accessibilityHint = @"摸到即删一位，长按清空";
+    A11yLog(@"删除键状态=可访问+AllowsDirectInteraction(0x%llx) 聚焦即删 数字键样本=0x%llx 取自 %@",
+            (unsigned long long)UIAccessibilityTraitAllowsDirectInteraction,
+            (unsigned long long)digitTraits, srcCls ?: @"?");
     LogAncestorTraits(v);
     // v11：只在「抬手」这一下删一位。按下不算，避免按住不放被当成连删；
     // 长按阈值提到 1.5 秒，正常抬手不会误触发全清
@@ -1348,7 +1358,7 @@ static void ConfigureDeleteControl(UIView *v) {
 
     v.isAccessibilityElement = NO;
     v.accessibilityTraits = 0;
-    v.accessibilityElementsHidden = YES;
+    v.accessibilityElementsHidden = NO;
     [v addSubview:cover];
     objc_setAssociatedObject(v, &kCoverRef, cover, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     A11yLog(@"删除键配置完成 cover(e=%d,traits=0x%llx,hidden=%d) 原生(e=%d,hidden=%d)",
@@ -1357,17 +1367,17 @@ static void ConfigureDeleteControl(UIView *v) {
             (int)v.accessibilityElementsHidden);
 }
 
-// v19：App 在切页 / 重排布局时会把 isAccessibilityElement 设回去，
-// 每轮巡检都要重申一次「整块退出无障碍树」，否则旁白又会拦第一下触摸。
-static void ReassertDeleteHidden(UIView *v) {
+// v20：App 切页/重排时会把属性设回去，每轮巡检重申一次：
+// 原生保持「不是无障碍元素」，覆盖层保持「可访问 + 直接触摸」。
+static void ReassertDeleteState(UIView *v) {
     if (!v) return;
     v.isAccessibilityElement = NO;
-    v.accessibilityElementsHidden = YES;
+    v.accessibilityElementsHidden = NO;
     UIView *cover = objc_getAssociatedObject(v, &kCoverRef);
     if (cover) {
-        cover.isAccessibilityElement = NO;
-        cover.accessibilityElementsHidden = YES;
-        cover.accessibilityTraits = 0;
+        cover.isAccessibilityElement = YES;
+        cover.accessibilityElementsHidden = NO;
+        cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
     }
 }
 
@@ -1387,7 +1397,7 @@ static void ScanDelete(UIWindow *win) {
     if (!win) return;
     gDelControl = nil;
     ScanDeleteAt(win, 0);
-    if (gDelControl) ReassertDeleteHidden(gDelControl);
+    if (gDelControl) ReassertDeleteState(gDelControl);
     BOOL byGeom = NO;
     if (!gDelControl && LooksLikeDialPad(win)) {
         UIView *g = FindGeometricDelete(win, win.bounds, 0, nil);
@@ -2170,7 +2180,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v19 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v20 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2182,7 +2192,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v19 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v20 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
