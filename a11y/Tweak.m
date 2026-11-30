@@ -940,6 +940,7 @@ static void EnforceDialText(void) {
     if (!gUserTyped) gUserTyped = @"";
     if (gUserTyped.length == 0) {
         if (disp.length) { gUserTyped = disp; gLastDial = disp; RefreshBarFor(disp); }
+        else if (gBar) { RefreshBarFor(@""); }   // v22：号码已空，候选条跟着收
         return;
     }
     if (![disp isEqualToString:gUserTyped]) {
@@ -1134,6 +1135,8 @@ static void AttachPadTaps(void) {
     WriteDialAllV10(after);
     gLastDial = after;
     gUserTyped = DigitsOnly(after);
+    // v22：删完必须刷新候选条。以前只写号码不刷新，清空后 159 那批候选会一直留在屏幕上。
+    RefreshBarFor(after);
     NSString *msg = after.length ? [NSString stringWithFormat:@"删除一位，还剩 %@", after] : @"号码已清空";
     // v12：以前延后 0.25 秒播报，常被旁白自己的语音压掉听不到；改成立即播
     UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, msg);
@@ -1147,6 +1150,8 @@ static void AttachPadTaps(void) {
         WriteDialAll(@"");
     }
     gLastDial = @"";
+    gUserTyped = @"";
+    RefreshBarFor(@"");   // v22：长按清空同样收掉候选条
     EnqueueAnnounce(@"号码已全部清空");
 }
 
@@ -1651,10 +1656,31 @@ static BOOL NumberIsKnown(NSString *d) {
     return NO;
 }
 
+// v22：候选条里可能正停在旁白焦点上。直接 removeFromSuperview，焦点会留在已经不存在的按钮上，
+// 表现为「号码清空了，候选条第一条还卡着焦点」。移除前先记一次，移除后把焦点交回拨号输入区。
+static BOOL BarHasFocusedElement(void) {
+    if (!gBar) return NO;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:gBar];
+    while (stack.count > 0) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        if (v.accessibilityElementIsFocused) return YES;
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+    return NO;
+}
+
 static void RemoveBar(void) {
+    BOOL hadFocus = BarHasFocusedElement();
     if (gBar) {
         [gBar removeFromSuperview];
         gBar = nil; gBarScroll = nil; gBarStack = nil;
+    }
+    if (hadFocus) {
+        UITextField *f = DialDisplayField();
+        if (!f) f = gDialField;
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, f);
+        A11yLog(@"候选条移除：焦点交回%@", f ? @"拨号输入区" : @"页面");
     }
 }
 
@@ -2215,7 +2241,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v21 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v22 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2227,7 +2253,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v21 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v22 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
