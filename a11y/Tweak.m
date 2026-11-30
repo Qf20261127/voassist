@@ -1368,21 +1368,24 @@ static void ConfigureDeleteControl(UIView *v) {
     // 但它能「摸到就抬手输入」。差别不在控件，而在区域：数字键住在 TPDialerNumberPad 里，
     // 那块是对旁白的直接触摸区，触摸整块交给 App；删除键住在这块区域外面，旁白才会逐元素拦。
     // 所以把覆盖层挂到拨号盘视图上（坐标换算），让删除键成为数字键的兄弟，享受同一套直通待遇。
-    UIView *pad = v.window ? FindNumberPad(v.window, 0) : nil;
-    if (pad) {
-        cover.frame = [v convertRect:v.bounds toView:pad];
+    // v23：挂回删除按钮的父视图（PHHandsetDialerView）。
+    // v21 把覆盖层挂进 TPDialerNumberPad 后，删除键实际在 y≈668，而拨号盘只有 345x400、底边 y=650，
+    // 覆盖层整个落在父 bounds 之外；clipsToBounds 虽然关了，但旁白命中测试仍按父视图 bounds 裁剪，
+    // 结果就是「按钮在无障碍树里存在，却摸不到也念不出」。所以必须挂到按钮的父视图这一层。
+    UIView *host = v.superview;
+    if (cover.superview) [cover removeFromSuperview];
+    if (host && host != v) {
+        cover.frame = [v convertRect:v.bounds toView:host];
         cover.autoresizingMask = UIViewAutoresizingNone;
-        if (pad.clipsToBounds) pad.clipsToBounds = NO;
-        [pad addSubview:cover];
-        A11yLog(@"删除键改挂到拨号盘 %@ 尺寸=%@ 原始clipsToBounds=%d pad(e=%d,traits=0x%llx)",
-                NSStringFromClass([pad class]), NSStringFromCGSize(pad.bounds.size),
-                (int)pad.clipsToBounds, (int)pad.isAccessibilityElement,
-                (unsigned long long)pad.accessibilityTraits);
+        [host addSubview:cover];
+        A11yLog(@"删除键覆盖层挂到 %@ 宿主尺寸=%@ 覆盖层frame=%@",
+                NSStringFromClass([host class]), NSStringFromCGSize(host.bounds.size),
+                NSStringFromCGRect(cover.frame));
     } else {
         cover.frame = v.bounds;
         cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [v addSubview:cover];
-        A11yLog(@"未找到拨号盘，删除键仍挂在原生按钮上");
+        A11yLog(@"删除键找不到父视图，覆盖层挂在按钮自身");
     }
     objc_setAssociatedObject(v, &kCoverRef, cover, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     A11yLog(@"删除键配置完成 cover(e=%d,traits=0x%llx,hidden=%d) 原生(e=%d,hidden=%d)",
@@ -1402,22 +1405,14 @@ static void ReassertDeleteState(UIView *v) {
         cover.isAccessibilityElement = YES;
         cover.accessibilityElementsHidden = NO;
         cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
-        // 挂在拨号盘上时父视图会重排，每轮按当前布局重算位置；也被移除了就重新挂回去
-        UIView *sup = cover.superview;
-        if (!sup) {
-            UIView *pad = v.window ? FindNumberPad(v.window, 0) : nil;
-            if (pad) {
-                cover.frame = [v convertRect:v.bounds toView:pad];
-                [pad addSubview:cover];
-            } else {
-                cover.frame = v.bounds;
-                [v addSubview:cover];
-            }
-        } else if (sup == v) {
-            cover.frame = v.bounds;
-        } else {
-            cover.frame = [v convertRect:v.bounds toView:sup];
+        // v23：宿主固定为删除按钮的父视图；若仍被挂进拨号盘（旧包残留或 App 重排），搬回去
+        UIView *host = v.superview ?: v;
+        if (cover.superview != host) {
+            [cover removeFromSuperview];
+            [host addSubview:cover];
+            A11yLog(@"删除键覆盖层重挂到 %@", NSStringFromClass([host class]));
         }
+        cover.frame = (host == v) ? v.bounds : [v convertRect:v.bounds toView:host];
     }
 }
 
@@ -2241,7 +2236,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v22 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v23 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2253,7 +2248,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v22 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v23 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
