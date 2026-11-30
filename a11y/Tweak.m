@@ -940,7 +940,7 @@ static void EnforceDialText(void) {
     if (!gUserTyped) gUserTyped = @"";
     if (gUserTyped.length == 0) {
         if (disp.length) { gUserTyped = disp; gLastDial = disp; RefreshBarFor(disp); }
-        else if (gBar) { RefreshBarFor(@""); }   // v22：号码已空，候选条跟着收
+        else { RefreshBarFor(@""); }   // v22：号码已空，候选条跟着收
         return;
     }
     if (![disp isEqualToString:gUserTyped]) {
