@@ -134,6 +134,12 @@ static void DrainQueue(void) {}
 static NSString *gLastDial = nil;
 static UITextField *gDialField = nil;
 static NSString *gUserTyped = nil;   // 用户自己敲进去的数字，用来识别 App 的自动补全
+// v24：刚把号码删到空。此时 App 常会把「会员 / 最近联系人」号码灌回显示框，
+// 以前看门狗把它当用户输入接受，屏幕上就留着那串号、焦点也停在那儿。
+static BOOL gAwaitClear = NO;
+// 只在这个时间窗内挡（App 通常删空后 1 秒内把会员号塞回来），超时自动失效，
+// 免得挡住用户后续的正常输入
+static NSTimeInterval gAwaitClearUntil = 0;
 static BOOL gAllowFullFill = NO;     // 用户主动选号（点候选）时放行一次完整号码
 static NSTimeInterval gLastAccept = 0;   // 上一次接受按键的时间，用来识别「一位一位瞬间连写」的填号
 static BOOL NumberIsKnown(NSString *d);
@@ -939,10 +945,21 @@ static void EnforceDialText(void) {
     NSString *disp = DigitsOnly(f.text ? f.text : @"");
     if (!gUserTyped) gUserTyped = @"";
     if (gUserTyped.length == 0) {
-        if (disp.length) { gUserTyped = disp; gLastDial = disp; RefreshBarFor(disp); }
-        else { RefreshBarFor(@""); }   // v22：号码已空，候选条跟着收
+        if (disp.length) {
+            if (gAwaitClear && [NSDate timeIntervalSinceReferenceDate] <= gAwaitClearUntil) {
+                // v24：这是刚删空之后 App 自己塞进来的会员/最近联系人号码，不能当用户输入接受，直接清掉
+                A11yLog(@"清空后清显示：App 塞入 %@，已清回空", disp);
+                WriteDialAllV10(@"");
+                RefreshBarFor(@"");
+            } else {
+                gUserTyped = disp; gLastDial = disp; RefreshBarFor(disp);
+            }
+        } else {
+            RefreshBarFor(@"");   // v22：号码已空，候选条跟着收
+        }
         return;
     }
+    gAwaitClear = NO;
     if (![disp isEqualToString:gUserTyped]) {
         if (disp.length < gUserTyped.length) {
             // 用户自己删掉了（原生路径），跟上
@@ -1137,6 +1154,19 @@ static void AttachPadTaps(void) {
     gUserTyped = DigitsOnly(after);
     // v22：删完必须刷新候选条。以前只写号码不刷新，清空后 159 那批候选会一直留在屏幕上。
     RefreshBarFor(after);
+    if (after.length == 0) {
+        gAwaitClear = YES;   // v24：接下来几拍看门狗把 App 塞回来的会员号清掉
+        gAwaitClearUntil = [NSDate timeIntervalSinceReferenceDate] + 4.0;
+        // 焦点从「会员 号码」那一行收回拨号输入区，否则号码没了焦点还停在那儿
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UITextField *field = DialDisplayField();
+            if (field) {
+                UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, field);
+                A11yLog(@"清空后焦点交回拨号输入区");
+            }
+        });
+    }
     NSString *msg = after.length ? [NSString stringWithFormat:@"删除一位，还剩 %@", after] : @"号码已清空";
     // v12：以前延后 0.25 秒播报，常被旁白自己的语音压掉听不到；改成立即播
     UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, msg);
@@ -1151,6 +1181,8 @@ static void AttachPadTaps(void) {
     }
     gLastDial = @"";
     gUserTyped = @"";
+    gAwaitClear = YES;   // v24：长按清空后同样要挡掉 App 塞回来的会员号
+    gAwaitClearUntil = [NSDate timeIntervalSinceReferenceDate] + 4.0;
     RefreshBarFor(@"");   // v22：长按清空同样收掉候选条
     EnqueueAnnounce(@"号码已全部清空");
 }
@@ -1324,96 +1356,99 @@ static void LogAncestorTraits(UIView *v) {
     A11yLog(@"删除键祖先链：%@", s);
 }
 
+// v24：覆盖层必须全局唯一。以前每 3 秒巡检都 new 一个挂上去，真机快照里同一位置堆了 24 个同名
+// A11yDelButton，旁白在它们之间来回跳（焦点不稳），每轮还带一串同步日志（顿感）。
+static UIView *gDelCover = nil;
+
+static void PurgeExtraCovers(UIView *host, UIView *keep) {
+    if (!host) return;
+    Class dc = [A11yDelButton class];
+    for (UIView *s in [host.subviews copy]) {
+        if ([s isKindOfClass:dc] && s != keep) {
+            [s removeFromSuperview];
+            A11yLog(@"移除堆叠的重复删除键覆盖层");
+        }
+    }
+}
+
 static void ConfigureDeleteControl(UIView *v) {
-    if (objc_getAssociatedObject(v, &kDelKey1)) return;
-    objc_setAssociatedObject(v, &kDelKey1, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!objc_getAssociatedObject(v, &kDelKey1))
+        objc_setAssociatedObject(v, &kDelKey1, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    // 手指点击只允许走一条路径：在原生删除按钮上盖一层透明按钮，原生收不到 touch，
-    // 从根本上消除「点一次删两位」。
-    A11yDelButton *cover = (A11yDelButton *)[A11yDelButton buttonWithType:UIButtonTypeCustom];
-    cover.frame = v.bounds;
-    cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    cover.backgroundColor = [UIColor clearColor];
-    cover.accessibilityLabel = @"删除";
-    // v20：换回官方推荐路线——保留可访问 + 直接触摸，再用
-    // accessibilityElementDidBecomeFocused 把「定位焦点」那一次一并做掉，等于摸到就删。
-    NSString *srcCls = nil;
-    NSUInteger digitTraits = DigitTraitsSample(v.window, &srcCls);
-    cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
-    cover.isAccessibilityElement = YES;
-    cover.accessibilityElementsHidden = NO;
-    cover.accessibilityLabel = @"删除";
-    cover.accessibilityHint = @"摸到即删一位，长按清空";
-    A11yLog(@"删除键状态=可访问+AllowsDirectInteraction(0x%llx) 聚焦即删 数字键样本=0x%llx 取自 %@",
-            (unsigned long long)UIAccessibilityTraitAllowsDirectInteraction,
-            (unsigned long long)digitTraits, srcCls ?: @"?");
-    LogAncestorTraits(v);
-    // v11：只在「抬手」这一下删一位。按下不算，避免按住不放被当成连删；
-    // 长按阈值提到 1.5 秒，正常抬手不会误触发全清
-    [cover addTarget:[A11yDel shared] action:@selector(tapUp:) forControlEvents:UIControlEventTouchUpInside];
-    UITapGestureRecognizer *ct = [[UITapGestureRecognizer alloc] initWithTarget:[A11yDel shared] action:@selector(tapGesture:)];
-    ct.cancelsTouchesInView = NO;
-    [cover addGestureRecognizer:ct];
+    A11yDelButton *cover = (A11yDelButton *)gDelCover;
+    if (!cover) {
+        // 手指点击只允许走一条路径：在原生删除按钮上盖一层透明按钮，原生收不到 touch，
+        // 从根本上消除「点一次删两位」。
+        cover = (A11yDelButton *)[A11yDelButton buttonWithType:UIButtonTypeCustom];
+        cover.backgroundColor = [UIColor clearColor];
+        cover.accessibilityLabel = @"删除";
+        cover.accessibilityHint = @"摸到即删一位，长按清空";
+        cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
+        cover.isAccessibilityElement = YES;
+        cover.accessibilityElementsHidden = NO;
+        // v11：只在「抬手」这一下删一位；长按阈值 1.5 秒，正常抬手不会误触发全清
+        [cover addTarget:[A11yDel shared] action:@selector(tapUp:) forControlEvents:UIControlEventTouchUpInside];
+        UITapGestureRecognizer *ct = [[UITapGestureRecognizer alloc] initWithTarget:[A11yDel shared] action:@selector(tapGesture:)];
+        ct.cancelsTouchesInView = NO;
+        [cover addGestureRecognizer:ct];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[A11yDel shared] action:@selector(longPress:)];
+        lp.minimumPressDuration = 1.5;
+        lp.cancelsTouchesInView = YES;
+        [cover addGestureRecognizer:lp];
+        gDelCover = cover;
+        NSString *srcCls = nil;
+        NSUInteger digitTraits = DigitTraitsSample(v.window, &srcCls);
+        A11yLog(@"删除键覆盖层创建 数字键样本=0x%llx 取自 %@",
+                (unsigned long long)digitTraits, srcCls ?: @"?");
+        LogAncestorTraits(v);
+    }
 
-    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
-        initWithTarget:[A11yDel shared] action:@selector(longPress:)];
-    lp.minimumPressDuration = 1.5;
-    lp.cancelsTouchesInView = YES;
-    [cover addGestureRecognizer:lp];
+    // 属性只在被改回去时才重新设置，避免每轮赋值触发旁白重新计算
+    if (!cover.isAccessibilityElement ||
+        cover.accessibilityTraits != UIAccessibilityTraitAllowsDirectInteraction) {
+        cover.isAccessibilityElement = YES;
+        cover.accessibilityElementsHidden = NO;
+        cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
+        A11yLog(@"删除键覆盖层属性被改回去，已校正");
+    }
 
     v.isAccessibilityElement = NO;
     v.accessibilityTraits = 0;
     v.accessibilityElementsHidden = NO;
-    // v21：真机日志显示数字键是 0x31（Button|Selected|PlaysSound），跟我们手上的删除键没本质差别，
-    // 但它能「摸到就抬手输入」。差别不在控件，而在区域：数字键住在 TPDialerNumberPad 里，
-    // 那块是对旁白的直接触摸区，触摸整块交给 App；删除键住在这块区域外面，旁白才会逐元素拦。
-    // 所以把覆盖层挂到拨号盘视图上（坐标换算），让删除键成为数字键的兄弟，享受同一套直通待遇。
-    // v23：挂回删除按钮的父视图（PHHandsetDialerView）。
-    // v21 把覆盖层挂进 TPDialerNumberPad 后，删除键实际在 y≈668，而拨号盘只有 345x400、底边 y=650，
-    // 覆盖层整个落在父 bounds 之外；clipsToBounds 虽然关了，但旁白命中测试仍按父视图 bounds 裁剪，
-    // 结果就是「按钮在无障碍树里存在，却摸不到也念不出」。所以必须挂到按钮的父视图这一层。
-    UIView *host = v.superview;
-    if (cover.superview) [cover removeFromSuperview];
-    if (host && host != v) {
-        cover.frame = [v convertRect:v.bounds toView:host];
-        cover.autoresizingMask = UIViewAutoresizingNone;
+
+    // v23：挂删除按钮的父视图 PHHandsetDialerView。
+    // 挂进 TPDialerNumberPad 会让覆盖层落在父 bounds 外 18pt，旁白命中测试按父 bounds 裁剪 → 摸不到、念不出。
+    UIView *host = v.superview ?: v;
+    PurgeExtraCovers(host, cover);
+    CGRect want = (host == v) ? v.bounds : [v convertRect:v.bounds toView:host];
+    BOOL changed = NO;
+    if (cover.superview != host) {
+        [cover removeFromSuperview];
         [host addSubview:cover];
-        A11yLog(@"删除键覆盖层挂到 %@ 宿主尺寸=%@ 覆盖层frame=%@",
-                NSStringFromClass([host class]), NSStringFromCGSize(host.bounds.size),
-                NSStringFromCGRect(cover.frame));
-    } else {
-        cover.frame = v.bounds;
-        cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [v addSubview:cover];
-        A11yLog(@"删除键找不到父视图，覆盖层挂在按钮自身");
+        changed = YES;
+    }
+    if (!CGRectEqualToRect(cover.frame, want)) {
+        cover.frame = want;
+        changed = YES;
+    }
+    if (host.subviews.lastObject != cover) {
+        [host bringSubviewToFront:cover];
+        changed = YES;
     }
     objc_setAssociatedObject(v, &kCoverRef, cover, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    A11yLog(@"删除键配置完成 cover(e=%d,traits=0x%llx,hidden=%d) 原生(e=%d,hidden=%d)",
-            (int)cover.isAccessibilityElement, (unsigned long long)cover.accessibilityTraits,
-            (int)cover.accessibilityElementsHidden, (int)v.isAccessibilityElement,
-            (int)v.accessibilityElementsHidden);
+    if (changed)
+        A11yLog(@"删除键覆盖层就位 宿主=%@ frame=%@ 宿主子视图=%lu",
+                NSStringFromClass([host class]), NSStringFromCGRect(want),
+                (unsigned long)host.subviews.count);
 }
 
 // v20：App 切页/重排时会把属性设回去，每轮巡检重申一次：
 // 原生保持「不是无障碍元素」，覆盖层保持「可访问 + 直接触摸」。
+// v24：统一走 ConfigureDeleteControl（幂等：复用同一个覆盖层，只在真被改动时才写日志），
+// 不再单独重设属性/重挂，避免每 3 秒触发旁白重算导致焦点跳动。
 static void ReassertDeleteState(UIView *v) {
     if (!v) return;
-    v.isAccessibilityElement = NO;
-    v.accessibilityElementsHidden = NO;
-    UIView *cover = objc_getAssociatedObject(v, &kCoverRef);
-    if (cover) {
-        cover.isAccessibilityElement = YES;
-        cover.accessibilityElementsHidden = NO;
-        cover.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
-        // v23：宿主固定为删除按钮的父视图；若仍被挂进拨号盘（旧包残留或 App 重排），搬回去
-        UIView *host = v.superview ?: v;
-        if (cover.superview != host) {
-            [cover removeFromSuperview];
-            [host addSubview:cover];
-            A11yLog(@"删除键覆盖层重挂到 %@", NSStringFromClass([host class]));
-        }
-        cover.frame = (host == v) ? v.bounds : [v convertRect:v.bounds toView:host];
-    }
+    ConfigureDeleteControl(v);
 }
 
 static UIView *gDelControl = nil;
@@ -2236,7 +2271,7 @@ __attribute__((constructor)) static void A11yInit(void) {
     gFooterReused = NO;
 
     // 加载探针：无论日志开关是否打开，都写一个标记文件；但「无障碍补丁已加载」只播报第一次
-    NSString *boot = [NSString stringWithFormat:@"CallA11y v23 已加载 %@\n", [NSDate date]];
+    NSString *boot = [NSString stringWithFormat:@"CallA11y v24 已加载 %@\n", [NSDate date]];
     [boot writeToFile:[DocDir() stringByAppendingPathComponent:@"a11y_boot.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSString *announced = [DocDir() stringByAppendingPathComponent:@"a11y_announced.txt"];
@@ -2248,7 +2283,7 @@ __attribute__((constructor)) static void A11yInit(void) {
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"无障碍补丁已加载，之后不会再提示");
         });
     }
-    A11yLog(@"CallA11y v23 载入，日志开关=%d", gLogEnabled);
+    A11yLog(@"CallA11y v24 载入，日志开关=%d", gLogEnabled);
 
     // 常驻巡检：拨号盘和设置页可能随时才出现，不再只盯前 15 秒
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:3.0
